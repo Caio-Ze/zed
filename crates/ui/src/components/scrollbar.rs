@@ -1073,6 +1073,7 @@ impl PartialEq for ScrollbarLayout {
 pub struct ScrollbarPrepaintState {
     parent_bounds_hitbox: Hitbox,
     thumbs: SmallVec<[ScrollbarLayout; 2]>,
+    position: ScrollbarPosition,
 }
 
 impl ScrollbarPrepaintState {
@@ -1091,11 +1092,38 @@ impl ScrollbarPrepaintState {
             }
         })
     }
+
+    fn should_show_scrollbars(&self, previous: Option<&Self>) -> bool {
+        previous.is_none_or(|previous| {
+            self.thumbs.iter().any(|thumb| {
+                self.position
+                    .changed_independently_of_content(previous.position, thumb.axis)
+            })
+        })
+    }
 }
 
 impl PartialEq for ScrollbarPrepaintState {
     fn eq(&self, other: &Self) -> bool {
         self.thumbs == other.thumbs
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollbarPosition {
+    offset: Point<Pixels>,
+    max_offset: Point<Pixels>,
+}
+
+impl ScrollbarPosition {
+    fn changed_independently_of_content(self, previous: Self, axis: ScrollbarAxis) -> bool {
+        let offset_delta = self.offset.along(axis) - previous.offset.along(axis);
+        if offset_delta == Pixels::ZERO {
+            return false;
+        }
+
+        let max_offset_delta = self.max_offset.along(axis) - previous.max_offset.along(axis);
+        offset_delta != -max_offset_delta
     }
 }
 
@@ -1143,6 +1171,13 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                 .disabled()
                 .not()
                 .then(|| ScrollbarPrepaintState {
+                    position: {
+                        let scroll_handle = self.state.read(cx).scroll_handle();
+                        ScrollbarPosition {
+                            offset: scroll_handle.offset(),
+                            max_offset: scroll_handle.max_offset(),
+                        }
+                    },
                     thumbs: {
                         let state = self.state.read(cx);
                         let thumb_ranges = state.thumb_ranges().collect::<SmallVec<[_; 2]>>();
@@ -1241,10 +1276,9 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                     },
                     parent_bounds_hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
                 });
-        if prepaint_state
-            .as_ref()
-            .is_some_and(|state| Some(state) != self.state.read(cx).last_prepaint_state.as_ref())
-        {
+        if prepaint_state.as_ref().is_some_and(|state| {
+            state.should_show_scrollbars(self.state.read(cx).last_prepaint_state.as_ref())
+        }) {
             self.state
                 .update(cx, |state, cx| state.show_scrollbars(window, cx));
         }
@@ -1567,5 +1601,67 @@ impl<T: ScrollableHandle> IntoElement for ScrollbarElement<T> {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::point;
+
+    #[test]
+    fn scrollbar_position_detects_user_scrolling() {
+        let previous = ScrollbarPosition {
+            offset: point(px(0.), px(-100.)),
+            max_offset: point(px(0.), px(500.)),
+        };
+        let current = ScrollbarPosition {
+            offset: point(px(0.), px(-120.)),
+            max_offset: previous.max_offset,
+        };
+
+        assert!(current.changed_independently_of_content(previous, ScrollbarAxis::Vertical));
+    }
+
+    #[test]
+    fn scrollbar_position_ignores_content_growth() {
+        let previous = ScrollbarPosition {
+            offset: point(px(0.), px(-100.)),
+            max_offset: point(px(0.), px(500.)),
+        };
+        let current = ScrollbarPosition {
+            offset: previous.offset,
+            max_offset: point(px(0.), px(520.)),
+        };
+
+        assert!(!current.changed_independently_of_content(previous, ScrollbarAxis::Vertical));
+    }
+
+    #[test]
+    fn scrollbar_position_ignores_content_growth_while_anchored_to_bottom() {
+        let previous = ScrollbarPosition {
+            offset: point(px(0.), px(-500.)),
+            max_offset: point(px(0.), px(500.)),
+        };
+        let current = ScrollbarPosition {
+            offset: point(px(0.), px(-520.)),
+            max_offset: point(px(0.), px(520.)),
+        };
+
+        assert!(!current.changed_independently_of_content(previous, ScrollbarAxis::Vertical));
+    }
+
+    #[test]
+    fn scrollbar_position_detects_scrolling_during_content_growth() {
+        let previous = ScrollbarPosition {
+            offset: point(px(0.), px(-500.)),
+            max_offset: point(px(0.), px(500.)),
+        };
+        let current = ScrollbarPosition {
+            offset: point(px(0.), px(-510.)),
+            max_offset: point(px(0.), px(520.)),
+        };
+
+        assert!(current.changed_independently_of_content(previous, ScrollbarAxis::Vertical));
     }
 }
